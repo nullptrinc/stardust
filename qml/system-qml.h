@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * SystemService: requests to lunar-settingsd, the root daemon behind the
- * Settings app, for platform apps. Each send() is one request on its own
- * connection; the answer comes back later as replied(), so a slow daemon
- * never blocks the QML thread.
+ * SystemService: requests to a root service, lunar-settingsd by default,
+ * for platform apps. Each send() is one Constellation request
+ * (/blinks/request/SERVICE/ID, see "Requests" in constellation.h); the
+ * answer comes back later as replied(), so a slow service never blocks the
+ * QML thread. The service learns who asks from the broker, not from here.
  *
  *     SystemService {
  *         id: system
@@ -11,22 +12,25 @@
  *     }
  *     system.send("bt power on")
  *
- * State to show comes from Constellation instead, as Blink objects under
- * /blinks/settings/. The protocol is lunar-settingsd's.
+ * State to show comes from Constellation as well, as Blink objects under
+ * /blinks/settings/. The commands are lunar-settingsd's.
  */
 #pragma once
 
+#include <QByteArray>
 #include <QHash>
 #include <QObject>
 #include <QString>
 
+struct cn_client;
+struct cn_object;
 class QSocketNotifier;
 class QTimer;
 
 class SdSystemService : public QObject {
 	Q_OBJECT
-	/* The daemon's socket; the default is lunar-settingsd's. */
-	Q_PROPERTY(QString socket MEMBER socket_ NOTIFY socketChanged)
+	/* The service asked; the default is lunar-settingsd's "settings". */
+	Q_PROPERTY(QString service MEMBER service_ NOTIFY serviceChanged)
 	/* Requests sent and not yet answered. */
 	Q_PROPERTY(int pending READ pending NOTIFY pendingChanged)
 	/* Seconds to wait for an answer before replied(..., "timeout", ...). */
@@ -42,27 +46,33 @@ public:
 	Q_INVOKABLE int send(const QString &request);
 
 signals:
-	/* ok: the daemon said "ok"; error: its code ("denied", "invalid",
+	/* ok: the service said "ok"; error: its code ("denied", "invalid",
 	 * "busy"... or "unavailable", "timeout" from here) when not; text: the
 	 * rest of the answer, lines included. */
 	void replied(int request, bool ok, const QString &error, const QString &text);
-	void socketChanged();
+	void serviceChanged();
 	void pendingChanged();
 	void timeoutChanged();
 
 private:
 	struct Request {
-		int fd = -1;
-		QSocketNotifier *notifier = nullptr;
+		QByteArray path;  /* /blinks/request/SERVICE/ID */
+		QByteArray reply; /* /blinks/reply/SERVICE/ID */
 		QTimer *timer = nullptr;
 	};
+	bool connectBroker();
+	void dispatch();
+	void lost();
+	static void changed(const cn_object *object, bool exists, void *data);
+	void answered(int id, const QString &answer);
 	void finish(int id, bool ok, const QString &error, const QString &text);
-	void receive(int id);
 
-	QString socket_ = QStringLiteral("/run/lunar-settings.sock");
+	QString service_ = QStringLiteral("settings");
 	int timeout_ = 10;
 	int last_id_ = 0;
 	QHash<int, Request> requests_;
+	cn_client *client_ = nullptr;
+	QSocketNotifier *notifier_ = nullptr;
 };
 
 void registerSystemTypes();

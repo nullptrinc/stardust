@@ -105,12 +105,14 @@ is a TV-style screen to try it: `STARRY_MODE=tv stardust tv.qml`.
   namespace (`values`, `exists`, `publish({...})`).
 
 - `SystemService` (in `Stardust 1.0`): requests to `lunar-settingsd`, the root
-  daemon behind Settings, for platform apps (signed with a platform key).
-  `send("bt power on")` returns a request number at once; the answer comes
-  later as `replied(request, ok, error, text)`: `error` is the daemon's code
-  (`denied`, `invalid`, `busy`, `unsupported`…) or `unavailable` and
-  `timeout` from here, `text` the rest of the answer, lines included. The
-  state to show is published under `/blinks/settings/` and read with `Blink`.
+  daemon behind Settings, for platform apps (signed with a platform key),
+  as Constellation requests (`/blinks/request/settings/ID`; `service` names
+  another service). `send("bt power on")` returns a request number at once;
+  the answer comes later as `replied(request, ok, error, text)`: `error` is
+  the daemon's code (`denied`, `invalid`, `busy`, `unsupported`…) or
+  `unavailable` and `timeout` from here, `text` the rest of the answer, lines
+  included. The state to show is published under `/blinks/settings/` and
+  read with `Blink`.
 
   ```qml
   property SystemService system: SystemService {

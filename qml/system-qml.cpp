@@ -5,55 +5,70 @@
 #include <QTimer>
 #include <QtQml>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <unistd.h>
-
-static constexpr int max_request = 512;
-static constexpr int max_reply = 8192;
+#include "constellation.h"
 
 SdSystemService::SdSystemService(QObject *parent) : QObject(parent) {}
 
 SdSystemService::~SdSystemService() {
 	for (const Request &request : std::as_const(requests_)) {
-		delete request.notifier;
 		delete request.timer;
-		close(request.fd);
 	}
+	delete notifier_;
+	/* Requests are leased: they go with the connection. */
+	cn_disconnect(client_);
+}
+
+/* A connection of its own, so requests die with this object, not the app. */
+bool SdSystemService::connectBroker() {
+	if (client_ && notifier_) {
+		return true;
+	}
+	cn_disconnect(client_);
+	client_ = cn_connect();
+	if (!client_) {
+		return false;
+	}
+	notifier_ = new QSocketNotifier(cn_fd(client_), QSocketNotifier::Read, this);
+	connect(notifier_, &QSocketNotifier::activated, this, &SdSystemService::dispatch);
+	return true;
 }
 
 int SdSystemService::send(const QString &text) {
 	int id = ++last_id_;
 	QByteArray line = text.trimmed().toUtf8();
-	QByteArray path = socket_.toLocal8Bit();
 	auto fail = [this, id](const QString &error, const QString &detail) {
 		/* Later, like any answer, so handlers see the request number first. */
 		QTimer::singleShot(0, this, [this, id, error, detail] { emit replied(id, false, error, detail); });
 		return id;
 	};
-	if (line.isEmpty() || line.size() > max_request || line.contains('\n') || line.contains('\0')) {
-		return fail(QStringLiteral("invalid"), QStringLiteral("one line of at most 512 bytes"));
+	char request_id[17], reply[CN_PATH_MAX];
+	cn_object object;
+	cn_request_id(request_id, sizeof(request_id));
+	if (line.isEmpty() || !cn_request_init(&object, service_.toUtf8().constData(), request_id,
+			line.constData()) || !cn_reply_path(object.path, reply, sizeof(reply))) {
+		return fail(QStringLiteral("invalid"),
+			QStringLiteral("one line of at most %1 bytes").arg(CN_COMMAND_MAX));
 	}
-	sockaddr_un address = {};
-	address.sun_family = AF_UNIX;
-	if (path.size() >= qsizetype(sizeof(address.sun_path))) {
-		return fail(QStringLiteral("unavailable"), QStringLiteral("socket path too long"));
+	if (!connectBroker()) {
+		return fail(QStringLiteral("unavailable"), QStringLiteral("no constellationd"));
 	}
-	memcpy(address.sun_path, path.constData(), size_t(path.size()));
-	int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-	if (fd < 0 || ::connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) < 0 ||
-			::send(fd, line.constData(), size_t(line.size()), MSG_NOSIGNAL) != line.size()) {
+	/* Subscribe first, so a quick answer cannot slip past. */
+	if (!cn_subscribe(client_, reply)) {
 		QString detail = QString::fromLocal8Bit(strerror(errno));
-		if (fd >= 0) {
-			close(fd);
-		}
+		lost();
 		return fail(QStringLiteral("unavailable"), detail);
 	}
+	if (!cn_publish(client_, &object)) {
+		QString detail = QString::fromLocal8Bit(strerror(errno));
+		bool denied = errno == EPERM;
+		cn_unsubscribe(client_, reply);
+		return fail(denied ? QStringLiteral("denied") : QStringLiteral("unavailable"), detail);
+	}
 	Request request;
-	request.fd = fd;
-	request.notifier = new QSocketNotifier(fd, QSocketNotifier::Read, this);
-	connect(request.notifier, &QSocketNotifier::activated, this, [this, id] { receive(id); });
+	request.path = object.path;
+	request.reply = reply;
 	request.timer = new QTimer(this);
 	request.timer->setSingleShot(true);
 	connect(request.timer, &QTimer::timeout, this, [this, id] {
@@ -62,25 +77,50 @@ int SdSystemService::send(const QString &text) {
 	request.timer->start(timeout_ * 1000);
 	requests_.insert(id, request);
 	emit pendingChanged();
+	/* The answer may already wait inside the library. */
+	QMetaObject::invokeMethod(this, &SdSystemService::dispatch, Qt::QueuedConnection);
 	return id;
 }
 
+void SdSystemService::dispatch() {
+	if (client_ && notifier_ && !cn_dispatch(client_, &SdSystemService::changed, this)) {
+		fprintf(stderr, "stardust: SystemService: constellationd went away\n");
+		lost();
+	}
+}
+
+/* The broker is gone, and every request with it. */
+void SdSystemService::lost() {
+	delete notifier_;
+	notifier_ = nullptr;
+	cn_disconnect(client_);
+	client_ = nullptr;
+	const QList<int> ids = requests_.keys();
+	for (int id : ids) {
+		finish(id, false, QStringLiteral("unavailable"), QStringLiteral("constellationd went away"));
+	}
+}
+
+void SdSystemService::changed(const cn_object *object, bool exists, void *data) {
+	auto *self = static_cast<SdSystemService *>(data);
+	static char text[CN_ANSWER_MAX + 1];
+	if (!exists || !cn_reply_answer(object, text, sizeof(text))) {
+		return;
+	}
+	for (auto it = self->requests_.cbegin(); it != self->requests_.cend(); ++it) {
+		if (it->reply == object->path) {
+			int id = it.key();
+			/* Queued: finish() talks to the broker, and this runs inside cn_dispatch. */
+			QString answer = QString::fromUtf8(text);
+			QMetaObject::invokeMethod(self, [self, id, answer] { self->answered(id, answer); },
+				Qt::QueuedConnection);
+			return;
+		}
+	}
+}
+
 /* "ok [TEXT]" or "err CODE [DETAIL]"; TEXT may run over several lines. */
-void SdSystemService::receive(int id) {
-	auto found = requests_.find(id);
-	if (found == requests_.end()) {
-		return;
-	}
-	char buffer[max_reply + 1];
-	ssize_t length = recv(found->fd, buffer, max_reply, 0);
-	if (length < 0 && (errno == EAGAIN || errno == EINTR)) {
-		return;
-	}
-	if (length <= 0) {
-		finish(id, false, QStringLiteral("unavailable"), QStringLiteral("no answer"));
-		return;
-	}
-	QString answer = QString::fromUtf8(buffer, length);
+void SdSystemService::answered(int id, const QString &answer) {
 	if (answer == QLatin1String("ok") || answer.startsWith(QLatin1String("ok ")) ||
 			answer.startsWith(QLatin1String("ok\n"))) {
 		finish(id, true, QString(), answer.mid(3));
@@ -98,11 +138,14 @@ void SdSystemService::finish(int id, bool ok, const QString &error, const QStrin
 	}
 	Request request = *found;
 	requests_.erase(found);
-	request.notifier->setEnabled(false);
-	request.notifier->deleteLater();
 	request.timer->stop();
 	request.timer->deleteLater();
-	close(request.fd);
+	if (client_ && notifier_) {
+		/* The service deletes its reply once the request goes. */
+		cn_unsubscribe(client_, request.reply.constData());
+		cn_delete(client_, request.path.constData());
+		QMetaObject::invokeMethod(this, &SdSystemService::dispatch, Qt::QueuedConnection);
+	}
 	emit pendingChanged();
 	emit replied(id, ok, error, text);
 }
