@@ -177,6 +177,12 @@ void Tree::apply(const Mutation &mutation, double now) {
 			node->text_color = *color;
 		}
 		break;
+	case Prop::Source:
+		if (auto *text = std::get_if<std::string>(&value)) {
+			node->source = *text;
+		}
+		break;
+	case Prop::FillMode: node->fill_mode = FillMode(as_int(value)); break;
 	case Prop::Points:
 		if (auto *points = std::get_if<std::vector<float>>(&value)) node->points = *points;
 		break;
@@ -265,6 +271,17 @@ void Tree::measure(const Node &node, TextMetrics &metrics, float &width, float &
 	if (node.kind == Kind::Label) {
 		width = metrics.text_width(node.text, node.font_size, node.bold);
 		height = metrics.line_height(node.font_size);
+	} else if (node.kind == Kind::Image) {
+		/* The natural size; one preferred side gives the other its aspect. */
+		width = node.image_width;
+		height = node.image_height;
+		if (node.image_width > 0 && node.image_height > 0) {
+			if (node.preferred_width >= 0 && node.preferred_height < 0) {
+				height = node.preferred_width * node.image_height / node.image_width;
+			} else if (node.preferred_height >= 0 && node.preferred_width < 0) {
+				width = node.preferred_height * node.image_width / node.image_height;
+			}
+		}
 	} else {
 		bool vertical = node.orientation == Orientation::TopToBottom;
 		size_t count = 0;

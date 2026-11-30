@@ -28,8 +28,32 @@ Window {
 ```
 
 Run it with `stardust app.qml`. Elements: `Window`, `Container`, `Label`,
-`Timer`, `Plot`. `STARDUST_TRACE=1` prints frame statistics for every
+`Image`, `Timer`, `Plot`. `STARDUST_TRACE=1` prints frame statistics for every
 animation; `STARDUST_CAPTURE=file.ppm` saves one frame of the window.
+
+## Images
+
+`Image` shows a PNG or JPEG file:
+
+```qml
+Image {
+    source: "art/cover.jpg"   // a path or file: URL; relative to the QML file
+    fillMode: "crop"          // "fit" (default), "crop" or "stretch"
+    preferredWidth: 240       // one side alone keeps the aspect
+    radius: 18                // rounds the picture itself
+}
+```
+
+- Files load on a thread of their own, never in a frame. `status` goes
+  `loading`, then `ready` or `error` (`null` without a source);
+  `sourceWidth` and `sourceHeight` give the file's size, which is also the
+  natural size in a layout.
+- Only local files: other URLs (`http:`, `qrc:`) end in `error`.
+- Pictures are scaled down to at most 2048 px a side for the GPU (JPEG
+  already while decoding), and every Image showing one file shares one
+  texture, freed once none shows it.
+- PNG needs libpng, JPEG libjpeg at build time; without one, its files end
+  in `error`.
 
 ## Materials
 
@@ -128,7 +152,7 @@ the system apps live in [sysapps](https://github.com/nullptrinc/sysapps).
 ## Building
 
 Needs Qt 6 (Core, Qml), wayland, EGL, GLES2, freetype and the Constellation
-client library.
+client library; libpng and libjpeg for `Image`.
 
 ```sh
 meson setup build --prefix=/opt/starry --libdir=lib

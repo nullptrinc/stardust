@@ -3,6 +3,9 @@
 #include <QElapsedTimer>
 #include <QMetaMethod>
 #include <QMetaProperty>
+#include <QQmlContext>
+#include <QUrl>
+#include <QtQml/qqml.h>
 #include <cstdio>
 #include <algorithm>
 #include <linux/input-event-codes.h>
@@ -54,7 +57,7 @@ bool convert(const char *name, const QVariant &value, Prop &prop, Value &out) {
 		Prop prop;
 		enum {
 			Float, Int, Bool, Color, Text, LayoutKind, Direction, Alignment, SurfaceKind,
-			ScrollKind,
+			ScrollKind, FillKind,
 		} type;
 	};
 	static const Entry entries[] = {
@@ -101,6 +104,8 @@ bool convert(const char *name, const QVariant &value, Prop &prop, Value &out) {
 		{"focusHighlight", Prop::FocusHighlight, Entry::Float},
 		{"focusTilt", Prop::FocusTilt, Entry::Float},
 		{"scroll", Prop::Scroll, Entry::ScrollKind},
+		{"resolvedSource", Prop::Source, Entry::Text},
+		{"fillMode", Prop::FillMode, Entry::FillKind},
 	};
 	for (const Entry &entry : entries) {
 		if (qstrcmp(entry.name, name) != 0) {
@@ -123,6 +128,9 @@ bool convert(const char *name, const QVariant &value, Prop &prop, Value &out) {
 			break;
 		case Entry::ScrollKind:
 			out = parse_enum(value.toString(), {"none", "horizontal", "vertical"});
+			break;
+		case Entry::FillKind:
+			out = parse_enum(value.toString(), {"fit", "crop", "stretch"});
 			break;
 		}
 		return true;
@@ -254,6 +262,47 @@ void SdNode::setPressed(bool pressed) {
 		pressed_ = pressed;
 		emit pressedChanged();
 	}
+}
+
+/* ---- SdImage ---- */
+
+void SdImage::setSource(const QString &source) {
+	if (source == source_) {
+		return;
+	}
+	source_ = source;
+	status_ = source.isEmpty() ? QStringLiteral("null") :
+		resolvedSource().isEmpty() ? QStringLiteral("error") : QStringLiteral("loading");
+	if (source.isEmpty()) {
+		source_width_ = source_height_ = 0;
+	}
+	emit sourceChanged();
+	emit statusChanged();
+	if (status_ == QLatin1String("error")) {
+		fprintf(stderr, "stardust: Image: only local files: %s\n", qPrintable(source));
+	}
+}
+
+QString SdImage::resolvedSource() const {
+	if (source_.isEmpty() || source_.startsWith(QLatin1Char('/'))) {
+		return source_;
+	}
+	QQmlContext *context = qmlContext(this);
+	QUrl url = context ? context->resolvedUrl(QUrl(source_)) : QUrl(source_);
+	if (url.isLocalFile()) {
+		return url.toLocalFile();
+	}
+	return url.scheme().isEmpty() ? source_ : QString();
+}
+
+void SdImage::loaded(int result, int width, int height) {
+	if (source_.isEmpty()) {
+		return;
+	}
+	status_ = result == 1 ? QStringLiteral("ready") : QStringLiteral("error");
+	source_width_ = width;
+	source_height_ = height;
+	emit statusChanged();
 }
 
 /* ---- SdTimer ---- */
@@ -450,6 +499,11 @@ void SdApp::drainEvents() {
 			}
 			break;
 		}
+		case Event::ImageStatus:
+			if (auto *image = qobject_cast<SdImage *>(node)) {
+				image->loaded(int(event.key), int(event.x), int(event.y));
+			}
+			break;
 		case Event::Closed:
 			break;
 		}

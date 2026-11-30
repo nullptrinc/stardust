@@ -31,11 +31,24 @@ ui_deps = [
   math,
 ]
 
+# Image files: PNG and JPEG, each optional; a missing one fails at run time.
+png_dep = dependency('libpng', required: false)
+jpeg_dep = dependency('libjpeg', required: false)
+image_args = []
+if png_dep.found()
+  ui_deps += png_dep
+  image_args += '-DSTARDUST_PNG'
+endif
+if jpeg_dep.found()
+  ui_deps += jpeg_dep
+  image_args += '-DSTARDUST_JPEG'
+endif
+
 ui_core = static_library('stardust-core',
-  'core/bridge.cpp', 'core/tree.cpp', 'core/renderer.cpp', 'core/core.cpp',
+  'core/bridge.cpp', 'core/tree.cpp', 'core/renderer.cpp', 'core/core.cpp', 'core/images.cpp',
   xdg_shell_code, xdg_shell_client,
   dependencies: ui_deps,
-  cpp_args: ui_cpp_args)
+  cpp_args: ui_cpp_args + image_args)
 
 ui_core_dep = declare_dependency(
   link_with: ui_core,

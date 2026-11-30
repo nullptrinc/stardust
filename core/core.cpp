@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <future>
+#include <unordered_map>
+#include <unordered_set>
 #include <fcntl.h>
 #include <linux/input-event-codes.h>
 #include <poll.h>
@@ -18,6 +20,7 @@
 #include <wayland-client.h>
 #include <wayland-egl.h>
 #include "core.h"
+#include "images.h"
 #include "renderer.h"
 #include "tree.h"
 #include "xdg-shell-client-protocol.h"
@@ -77,6 +80,16 @@ struct Core::State {
 	Tree tree;
 	Renderer renderer;
 
+	/* Image files by path, shared by every Image that shows one, and
+	 * dropped once none does. */
+	struct Texture {
+		enum State : uint8_t { Loading, Ready, Failed } state = Loading;
+		GLuint id = 0;
+		float width = 0, height = 0; // the file's pixel size
+	};
+	std::unordered_map<std::string, Texture> textures;
+	std::unique_ptr<ImageLoader> loader;
+
 	struct Touch {
 		bool down = false;
 		NodeId node = 0;
@@ -98,6 +111,12 @@ struct Core::State {
 	void draw(NodeId id, float alpha, float k, float tx, float ty);
 	bool frame(); // true when the focus moved and wants another frame
 	void teardown();
+
+	/* Loads what Image nodes show, tells the application what came of it,
+	 * and lets go of textures nobody shows. */
+	void sync_images();
+	void take_images();
+	void draw_image(const Node &node, float x, float y, float k, float alpha);
 
 	void key(uint32_t code, bool down);
 	bool navigate(uint32_t code, double now);
@@ -471,6 +490,9 @@ void Core::State::draw(NodeId id, float alpha, float k, float tx, float ty) {
 		style.glow_color = node->text_glow_color;
 		renderer.text(x, y, node->text, node->font_size * k, node->bold, color, style);
 	}
+	if (node->kind == Kind::Image) {
+		draw_image(*node, x, y, k, alpha);
+	}
 	if (node->kind == Kind::Plot) {
 		Color color = node->text_color;
 		color.a *= alpha;
@@ -546,16 +568,118 @@ bool Core::State::frame() {
 	return refocused;
 }
 
+/* ---- images ---- */
+
+void Core::State::sync_images() {
+	std::unordered_set<std::string> shown;
+	tree.for_each([&](Node &node) {
+		if (node.kind != Kind::Image) {
+			return;
+		}
+		if (node.source.empty()) {
+			node.image_width = node.image_height = 0;
+			node.reported.clear();
+			return;
+		}
+		shown.insert(node.source);
+		auto found = textures.find(node.source);
+		if (found == textures.end()) {
+			textures[node.source] = Texture{};
+			loader->request(node.source);
+			return;
+		}
+		const Texture &texture = found->second;
+		if (texture.state == Texture::Loading || node.reported == node.source) {
+			return;
+		}
+		bool ready = texture.state == Texture::Ready;
+		node.image_width = ready ? texture.width : 0;
+		node.image_height = ready ? texture.height : 0;
+		node.reported = node.source;
+		bridge.push_event({Event::ImageStatus, node.id, texture.width, texture.height,
+			ready ? 1u : 2u, false});
+		dirty = true;
+	});
+	for (auto it = textures.begin(); it != textures.end();) {
+		if (it->second.state != Texture::Loading && !shown.count(it->first)) {
+			renderer.release(it->second.id);
+			it = textures.erase(it);
+		} else {
+			++it;
+		}
+	}
+}
+
+void Core::State::take_images() {
+	std::vector<DecodedImage> images = loader->take();
+	if (images.empty()) {
+		return;
+	}
+	for (DecodedImage &image : images) {
+		Texture &texture = textures[image.path];
+		texture.width = float(image.width);
+		texture.height = float(image.height);
+		texture.id = image.error.empty() ?
+			renderer.upload(image.texture_width, image.texture_height, image.pixels.data()) : 0;
+		texture.state = texture.id ? Texture::Ready : Texture::Failed;
+		if (image.error.empty() && !texture.id) {
+			fprintf(stderr, "stardust: image %s: the GPU took no %dx%d texture\n",
+				image.path.c_str(), image.texture_width, image.texture_height);
+		}
+	}
+	sync_images();
+}
+
+/* fit: all of the picture, centred, in its aspect; crop: the box filled,
+ * the overflow cut off evenly; stretch: the box filled, aspect ignored. */
+void Core::State::draw_image(const Node &node, float x, float y, float k, float alpha) {
+	auto found = textures.find(node.source);
+	if (found == textures.end() || found->second.state != Texture::Ready) {
+		return;
+	}
+	const Texture &texture = found->second;
+	float w = node.width * k, h = node.height * k;
+	float iw = texture.width, ih = texture.height;
+	float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
+	if (node.fill_mode == FillMode::Fit) {
+		float fit = std::min(w / iw, h / ih);
+		float dw = iw * fit, dh = ih * fit;
+		x += (w - dw) / 2;
+		y += (h - dh) / 2;
+		w = dw;
+		h = dh;
+	} else if (node.fill_mode == FillMode::Crop) {
+		float fill = std::max(w / iw, h / ih);
+		float fu = w / (iw * fill), fv = h / (ih * fill);
+		u0 = 0.5f - fu / 2;
+		u1 = 0.5f + fu / 2;
+		v0 = 0.5f - fv / 2;
+		v1 = 0.5f + fv / 2;
+	}
+	renderer.image(x, y, w, h, node.radius * k, texture.id, u0, v0, u1, v1, alpha);
+}
+
 /* ---- the render thread ---- */
 
 void Core::State::run() {
 	bool animating = false;
+	/* Textures up to 2048 px a side: enough for a 1080p screen, and kind to
+	 * the memory of a TV box. */
+	loader = std::make_unique<ImageLoader>(bridge.wake_core,
+		std::min(2048, renderer.max_texture_size()));
 	while (running) {
 		auto mutations = bridge.take_mutations();
 		double now = now_seconds();
+		bool images = false;
 		for (const auto &mutation : mutations) {
 			tree.apply(mutation, now);
+			images |= mutation.op == Mutation::Destroy ||
+				(mutation.op == Mutation::Set && mutation.prop == Prop::Source);
 		}
+		if (images) {
+			sync_images();
+		}
+		take_images();
 		dirty |= !mutations.empty();
 		bool was_animating = animating;
 		animating = tree.step(now);
@@ -620,6 +744,11 @@ void Core::State::run() {
 }
 
 void Core::State::teardown() {
+	loader.reset(); // joins the loader thread before the GL context goes
+	for (auto &entry : textures) {
+		renderer.release(entry.second.id);
+	}
+	textures.clear();
 	if (egl_display != EGL_NO_DISPLAY) {
 		eglMakeCurrent(egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 		if (egl_surface != EGL_NO_SURFACE) {

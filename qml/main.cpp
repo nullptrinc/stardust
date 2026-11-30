@@ -34,6 +34,7 @@ int main(int argc, char *argv[]) {
 	qmlRegisterType<SdLabel>("Stardust", 1, 0, "Label");
 	qmlRegisterType<SdTimer>("Stardust", 1, 0, "Timer");
 	qmlRegisterType<SdPlot>("Stardust", 1, 0, "Plot");
+	qmlRegisterType<SdImage>("Stardust", 1, 0, "Image");
 	registerConstellationTypes();
 	registerThemeTypes();
 	registerSystemTypes();

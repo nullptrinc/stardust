@@ -139,6 +139,38 @@ void main() {
 }
 )";
 
+/* Like rect_vertex, plus texture coordinates that reach the sampler as
+ * they are: Mali-400 class GPUs keep full precision only for those. */
+const char *image_vertex = R"(
+attribute vec2 a_position;
+attribute vec2 a_local;
+attribute vec2 a_uv;
+uniform vec2 u_screen;
+varying vec2 v_local;
+varying vec2 v_uv;
+void main() {
+	v_local = a_local;
+	v_uv = a_uv;
+	vec2 clip = a_position / u_screen * 2.0 - 1.0;
+	gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
+}
+)";
+
+const char *image_fragment = R"(
+precision mediump float;
+varying vec2 v_local;
+varying vec2 v_uv;
+uniform vec2 u_half;
+uniform float u_radius;
+uniform float u_alpha;
+uniform sampler2D u_image;
+void main() {
+	vec2 q = abs(v_local) - u_half + u_radius;
+	float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - u_radius;
+	gl_FragColor = texture2D(u_image, v_uv) * (u_alpha * clamp(0.5 - d, 0.0, 1.0));
+}
+)";
+
 const char *text_vertex = R"(
 attribute vec2 a_position;
 attribute vec2 a_uv;
@@ -232,6 +264,24 @@ bool Renderer::init(const char *regular_font, const char *bold_font) {
 	text_offset_ = glGetUniformLocation(text_program_, "u_offset");
 	text_color_ = glGetUniformLocation(text_program_, "u_color");
 	text_atlas_ = glGetUniformLocation(text_program_, "u_atlas");
+
+	image_program_ = glCreateProgram();
+	glAttachShader(image_program_, compile(GL_VERTEX_SHADER, image_vertex));
+	glAttachShader(image_program_, compile(GL_FRAGMENT_SHADER, image_fragment));
+	glBindAttribLocation(image_program_, 0, "a_position");
+	glBindAttribLocation(image_program_, 1, "a_local");
+	glBindAttribLocation(image_program_, 2, "a_uv");
+	glLinkProgram(image_program_);
+	image_screen_ = glGetUniformLocation(image_program_, "u_screen");
+	image_half_ = glGetUniformLocation(image_program_, "u_half");
+	image_radius_ = glGetUniformLocation(image_program_, "u_radius");
+	image_alpha_ = glGetUniformLocation(image_program_, "u_alpha");
+	image_sampler_ = glGetUniformLocation(image_program_, "u_image");
+	GLint largest = 0;
+	glGetIntegerv(GL_MAX_TEXTURE_SIZE, &largest);
+	if (largest > 0) {
+		max_texture_ = largest;
+	}
 
 	atlas_.create();
 	glow_atlas_.create();
@@ -357,6 +407,68 @@ void Renderer::lines(float x, float y, float w, float h,
 	glLineWidth(scale_);
 	glDrawArrays(GL_LINES, 0, vertices.size() / 2);
 	glLineWidth(1);
+}
+
+GLuint Renderer::upload(int width, int height, const unsigned char *pixels) {
+	if (width <= 0 || height <= 0 || width > max_texture_ || height > max_texture_) {
+		return 0;
+	}
+	GLuint texture = 0;
+	glGenTextures(1, &texture);
+	glBindTexture(GL_TEXTURE_2D, texture);
+	/* Sizes need not be powers of two: no mipmaps, edges clamped. */
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+	if (glGetError() != GL_NO_ERROR) {
+		glDeleteTextures(1, &texture);
+		return 0;
+	}
+	return texture;
+}
+
+void Renderer::release(GLuint texture) {
+	if (texture) {
+		glDeleteTextures(1, &texture);
+	}
+}
+
+void Renderer::image(float x, float y, float w, float h, float radius, GLuint texture,
+		float u0, float v0, float u1, float v1, float alpha) {
+	if (!texture || alpha <= 0 || w <= 0 || h <= 0) {
+		return;
+	}
+	float s = scale_;
+	float hw = w * s / 2, hh = h * s / 2;
+	/* One device pixel around the box for the antialiased edge; the
+	 * texture coordinates run on with it and clamp. */
+	float du = (u1 - u0) / (w * s), dv = (v1 - v0) / (h * s);
+	float x0 = x * s - 1, y0 = y * s - 1, x1 = (x + w) * s + 1, y1 = (y + h) * s + 1;
+	float vertices[] = {
+		x0, y0, -hw - 1, -hh - 1, u0 - du, v0 - dv,
+		x1, y0, hw + 1, -hh - 1, u1 + du, v0 - dv,
+		x0, y1, -hw - 1, hh + 1, u0 - du, v1 + dv,
+		x1, y1, hw + 1, hh + 1, u1 + du, v1 + dv,
+	};
+	glUseProgram(image_program_);
+	glUniform2f(image_screen_, width_px_, height_px_);
+	glUniform2f(image_half_, hw, hh);
+	glUniform1f(image_radius_, std::fmin(radius * s, std::fmin(hw, hh)));
+	glUniform1f(image_alpha_, alpha);
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, texture);
+	glUniform1i(image_sampler_, 0);
+	glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 24, vertices);
+	glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 24, vertices + 2);
+	glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 24, vertices + 4);
+	glEnableVertexAttribArray(0);
+	glEnableVertexAttribArray(1);
+	glEnableVertexAttribArray(2);
+	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	glDisableVertexAttribArray(2);
 }
 
 void Renderer::set_size(bool bold, int pixel_size) {

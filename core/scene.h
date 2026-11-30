@@ -20,7 +20,7 @@ namespace stardust {
 
 using NodeId = uint32_t;
 
-enum class Kind : uint8_t { Container, Label, Plot };
+enum class Kind : uint8_t { Container, Label, Plot, Image };
 enum class Layout : uint8_t { Stack, Dock };
 enum class Orientation : uint8_t { TopToBottom, LeftToRight };
 enum class Align : uint8_t { Fill, Start, Center, End };
@@ -53,7 +53,13 @@ enum class Prop : uint8_t {
 	Focusable, FocusScale, FocusShadow, FocusHighlight, FocusTilt,
 	Focus, // any value: move the focus to this node
 	Scroll, // ScrollAxis: keeps the focused descendant inside the node
+	// Images: a PNG or JPEG file, decoded off the render thread; FillMode
+	// says how it meets the node's box. Its pixel size is the natural size.
+	Source, // std::string: a local file path
+	FillMode, // FillMode
 };
+
+enum class FillMode : uint8_t { Fit, Crop, Stretch };
 
 enum class ScrollAxis : uint8_t { None, Horizontal, Vertical };
 
@@ -77,6 +83,7 @@ struct Event {
 		Activated, // OK on the focused node
 		Back, // Back or Escape; node is the focused node, or 0
 		Key, // any other key, or an arrow with nowhere to go: key and down
+		ImageStatus, // an Image's source loaded (key 1) or failed (key 2); x, y: its size
 	} type;
 	NodeId node = 0;
 	float x = 0, y = 0;

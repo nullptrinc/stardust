@@ -58,6 +58,15 @@ public:
 
 	void lines(float x, float y, float w, float h, const std::vector<float> &points, Color color);
 
+	/* Images: premultiplied RGBA textures. upload returns 0 on failure. */
+	GLuint upload(int width, int height, const unsigned char *pixels);
+	void release(GLuint texture);
+	/* Draws the texture's (u0,v0)-(u1,v1) into a rounded box, faded by alpha. */
+	void image(float x, float y, float w, float h, float radius, GLuint texture,
+		float u0, float v0, float u1, float v1, float alpha);
+	/* The largest texture side the GPU takes. */
+	int max_texture_size() const { return max_texture_; }
+
 	float text_width(const std::string &text, float size, bool bold) override;
 	float line_height(float size) override;
 
@@ -85,7 +94,9 @@ private:
 		bool bold, Source source);
 	void set_size(bool bold, int pixel_size);
 
-	GLuint rect_program_ = 0, text_program_ = 0, material_program_ = 0;
+	GLuint rect_program_ = 0, text_program_ = 0, material_program_ = 0, image_program_ = 0;
+	GLint image_screen_, image_half_, image_radius_, image_alpha_, image_sampler_;
+	int max_texture_ = 2048;
 	GLint rect_screen_, rect_half_, rect_radius_, rect_color_;
 	GLint text_screen_, text_color_, text_atlas_, text_offset_;
 	struct {

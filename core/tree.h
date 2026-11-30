@@ -35,6 +35,10 @@ struct Node {
 
 	std::string text;
 	std::vector<float> points; // independent normalized line segments (x1,y1,x2,y2)
+	std::string source; // Image: a file path
+	FillMode fill_mode = FillMode::Fit;
+	float image_width = 0, image_height = 0; // Image: the source's pixel size, once loaded
+	std::string reported; // Image: the source whose status the application has heard
 	Color text_color = Color::rgb(0xffffffff);
 	float font_size = 16;
 	bool bold = false;
@@ -91,6 +95,12 @@ public:
 
 	Node *get(NodeId id);
 	NodeId root() const { return root_; }
+	template <typename F>
+	void for_each(F f) {
+		for (auto &entry : nodes_) {
+			f(entry.second);
+		}
+	}
 
 	/* ---- focus (call after layout) ---- */
 	NodeId focused() const { return focused_; }

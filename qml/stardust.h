@@ -218,6 +218,45 @@ private:
 	QString color_ = QStringLiteral("#ffffff");
 };
 
+/* A PNG or JPEG file: "source" is a path or file: URL, relative ones to the
+ * QML file. It loads off the render thread; "status" goes "loading", then
+ * "ready" or "error" ("null" without a source), and sourceWidth/Height
+ * give its pixel size, which is also its natural size in a layout. One
+ * preferred side alone keeps the aspect. fillMode: "fit" (all of it, in
+ * its aspect), "crop" (the box filled, the rest cut off) or "stretch".
+ * radius rounds the corners of the picture itself. */
+class SdImage : public SdNode {
+	Q_OBJECT
+	Q_PROPERTY(QString source READ source WRITE setSource NOTIFY sourceChanged)
+	/* The file the render core opens, or "" for what it cannot. */
+	Q_PROPERTY(QString resolvedSource READ resolvedSource NOTIFY sourceChanged)
+	Q_PROPERTY(QString fillMode MEMBER fill_mode_ NOTIFY fillModeChanged)
+	Q_PROPERTY(QString status READ status NOTIFY statusChanged)
+	Q_PROPERTY(int sourceWidth READ sourceWidth NOTIFY statusChanged)
+	Q_PROPERTY(int sourceHeight READ sourceHeight NOTIFY statusChanged)
+
+public:
+	using SdNode::SdNode;
+	stardust::Kind kind() const override { return stardust::Kind::Image; }
+	QString source() const { return source_; }
+	void setSource(const QString &source);
+	QString resolvedSource() const;
+	QString status() const { return status_; }
+	int sourceWidth() const { return source_width_; }
+	int sourceHeight() const { return source_height_; }
+	/* From the render core: 1 loaded, 2 failed. */
+	void loaded(int result, int width, int height);
+
+signals:
+	void sourceChanged();
+	void fillModeChanged();
+	void statusChanged();
+
+private:
+	QString source_, fill_mode_ = QStringLiteral("fit"), status_ = QStringLiteral("null");
+	int source_width_ = 0, source_height_ = 0;
+};
+
 /* The top-level element: one application window. */
 class SdWindow : public SdNode {
 	Q_OBJECT
