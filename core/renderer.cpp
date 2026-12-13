@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <vector>
 #include "renderer.h"
+#include "artwork.h"
 
 namespace stardust {
 
@@ -14,7 +15,7 @@ const char *rect_vertex = R"(
 attribute vec2 a_position;
 attribute vec2 a_local;
 uniform vec2 u_screen;
-varying vec2 v_local;
+varying mediump vec2 v_local;
 void main() {
 	v_local = a_local;
 	vec2 clip = a_position / u_screen * 2.0 - 1.0;
@@ -25,7 +26,7 @@ void main() {
 /* Signed distance to a rounded box; one pixel of antialiasing. */
 const char *rect_fragment = R"(
 precision mediump float;
-varying vec2 v_local;
+varying mediump vec2 v_local;
 uniform vec2 u_half;
 uniform float u_radius;
 uniform vec4 u_color;
@@ -49,7 +50,7 @@ precision highp float;
 #else
 precision mediump float;
 #endif
-varying vec2 v_local;
+varying mediump vec2 v_local;
 uniform vec2 u_half;
 uniform float u_radius;
 uniform vec4 u_top, u_bottom, u_border_color, u_shadow_color, u_glow_color;
@@ -223,12 +224,18 @@ bool Renderer::init(const char *regular_font, const char *bold_font) {
 	text_color_ = glGetUniformLocation(text_program_, "u_color");
 	text_atlas_ = glGetUniformLocation(text_program_, "u_atlas");
 
+	glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_texture_size_);
 	atlas_.create();
 	glow_atlas_.create();
 	return true;
 }
 
 void Renderer::begin(int width_px, int height_px, float scale) {
+	std::erase_if(textures_, [](const auto &entry) {
+		if (!entry.first.expired()) return false;
+		glDeleteTextures(1, &entry.second);
+		return true;
+	});
 	width_px_ = width_px;
 	height_px_ = height_px;
 	scale_ = scale;
@@ -276,6 +283,10 @@ void Renderer::rect(float x, float y, float w, float h, float radius, const Mate
 		return;
 	}
 	float s = scale_;
+	if (m.surface == Surface::Lunar) {
+		artwork(lunar_, lunar_fragment, x, y, w, h, radius, alpha);
+		return;
+	}
 	/* Room around the box for the drop shadow and the glow. */
 	float margin = std::max(m.shadow * 1.4f, m.glow) * s + 1;
 	float x0 = x * s - margin, y0 = y * s - margin;
@@ -314,6 +325,71 @@ void Renderer::rect(float x, float y, float w, float h, float radius, const Mate
 	glEnableVertexAttribArray(0);
 	glEnableVertexAttribArray(1);
 	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+
+void Renderer::artwork(Artwork &art, const char *fragment, float x, float y, float w, float h,
+		float radius, float alpha, float u, float v) {
+	if (!art.program) {
+		std::string source = std::string(artwork_header) + fragment;
+		art.program = link(rect_vertex, source.c_str(), "a_local");
+		art.screen = glGetUniformLocation(art.program, "u_screen");
+		art.half = glGetUniformLocation(art.program, "u_half");
+		art.radius = glGetUniformLocation(art.program, "u_radius");
+		art.alpha = glGetUniformLocation(art.program, "u_alpha");
+		art.uv_scale = glGetUniformLocation(art.program, "u_uv_scale");
+	}
+	float hw = w * scale_ / 2, hh = h * scale_ / 2;
+	float x0 = x * scale_, y0 = y * scale_, x1 = x0 + 2 * hw, y1 = y0 + 2 * hh;
+	float vertices[] = {
+		x0,y0,-hw,-hh, x1,y0,hw,-hh, x0,y1,-hw,hh, x1,y1,hw,hh,
+	};
+	glUseProgram(art.program);
+	glUniform2f(art.screen, width_px_, height_px_);
+	glUniform2f(art.half, hw, hh);
+	glUniform1f(art.radius, std::clamp(radius * scale_, 0.f, std::min(hw, hh)));
+	glUniform1f(art.alpha, alpha);
+	glUniform2f(art.uv_scale, u, v);
+	glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, vertices);
+	glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, vertices + 2);
+	glEnableVertexAttribArray(0);
+	glEnableVertexAttribArray(1);
+	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+
+void Renderer::image(float x, float y, float w, float h, float radius, const BitmapPtr &bitmap,
+		FillMode mode, float alpha) {
+	if (!bitmap || w <= 0 || h <= 0 || alpha <= 0) return;
+	int bw = bitmap->width, bh = bitmap->height;
+	if (bw <= 0 || bh <= 0 || bw > max_texture_size_ || bh > max_texture_size_ ||
+			bitmap->rgba.size() != size_t(bw) * bh * 4) return;
+	glActiveTexture(GL_TEXTURE0);
+	auto [it, fresh] = textures_.try_emplace(bitmap, 0);
+	GLuint &texture = it->second;
+	if (fresh) {
+		glGenTextures(1, &texture);
+		glBindTexture(GL_TEXTURE_2D, texture);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, bw, bh, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+			bitmap->rgba.data());
+	} else {
+		glBindTexture(GL_TEXTURE_2D, texture);
+	}
+	float u = 1, v = 1;
+	if (mode == FillMode::Fit) {
+		float scale = std::min(w / bw, h / bh);
+		x += (w - bw * scale) / 2;
+		y += (h - bh * scale) / 2;
+		w = bw * scale;
+		h = bh * scale;
+	} else if (mode == FillMode::Crop) {
+		float scale = std::max(w / bw, h / bh);
+		u = w / (bw * scale);
+		v = h / (bh * scale);
+	}
+	artwork(image_, image_fragment, x, y, w, h, radius, alpha, u, v);
 }
 
 // Plot coordinates stay inside the node; incomplete/non-finite segments are ignored.

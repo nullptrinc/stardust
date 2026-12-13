@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include <EGL/egl.h>
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -15,6 +16,8 @@
 #include <unistd.h>
 #include <wayland-client.h>
 #include <wayland-egl.h>
+#include <linux/input-event-codes.h>
+#include "text-input-client-protocol.h"
 #include "core.h"
 #include "renderer.h"
 #include "tree.h"
@@ -46,6 +49,13 @@ struct Core::State {
 	xdg_wm_base *wm_base = nullptr;
 	wl_seat *seat = nullptr;
 	wl_touch *touch = nullptr;
+	wl_keyboard *keyboard = nullptr;
+	zwp_text_input_manager_v3 *manager = nullptr;
+	zwp_text_input_v3 *input = nullptr;
+	bool entered = false, enabled = false;
+	std::string mode, pending_text;
+	NodeId input_serial = 0;
+	uint32_t commits = 0;
 	wl_output *output = nullptr;
 	wl_surface *surface = nullptr;
 	xdg_surface *window = nullptr;
@@ -134,6 +144,21 @@ static const wl_output_listener output_listener = {
 	output_geometry, output_mode, output_done, output_scale,
 };
 
+static constexpr float thumb = 11.f;
+
+// Keep the original target when the finger leaves the track. Only release commits.
+static bool slider_event(Core::State *s, NodeId id, float x, Event::Type type) {
+	Node *node = s->tree.get(id);
+	if (!node || node->kind != Kind::Slider) return false;
+	for (Node *n = node; n; n = s->tree.get(n->parent)) {
+		if (n->opacity.value <= 0.01f) return true;
+		x -= n->tx.value;
+	}
+	float fraction = (x - node->x - thumb) / std::max(1.f, node->width - 2 * thumb);
+	s->bridge.push_event({type, id, std::clamp(fraction, 0.f, 1.f), 0});
+	return true;
+}
+
 static void touch_down(void *data, wl_touch *, uint32_t, uint32_t, wl_surface *, int32_t id,
 		wl_fixed_t fx, wl_fixed_t fy) {
 	auto *s = static_cast<Core::State *>(data);
@@ -142,9 +167,14 @@ static void touch_down(void *data, wl_touch *, uint32_t, uint32_t, wl_surface *,
 	}
 	float x = wl_fixed_to_double(fx), y = wl_fixed_to_double(fy);
 	NodeId node = s->tree.hit(x, y);
+	if (Node *hit = s->tree.get(node); hit && hit->kind == Kind::Slider) {
+		for (const auto &other : s->touches)
+			if (other.down && other.node == node) return;
+	}
 	s->touches[id] = {true, node, x, y, x, y};
 	if (node) {
 		s->bridge.push_event({Event::Pressed, node, x, y});
+		slider_event(s, node, x, Event::SliderMoved);
 	}
 }
 static void touch_up(void *data, wl_touch *, uint32_t, uint32_t, int32_t id) {
@@ -158,6 +188,7 @@ static void touch_up(void *data, wl_touch *, uint32_t, uint32_t, int32_t id) {
 		return;
 	}
 	s->bridge.push_event({Event::Released, t.node, t.x, t.y});
+	if (slider_event(s, t.node, t.x, Event::SliderCommitted)) return;
 	if (std::hypot(t.x - t.start_x, t.y - t.start_y) < tap_slop && s->tree.hit(t.x, t.y) == t.node) {
 		s->bridge.push_event({Event::Clicked, t.node, t.x, t.y});
 	}
@@ -168,12 +199,14 @@ static void touch_motion(void *data, wl_touch *, uint32_t, int32_t id, wl_fixed_
 	if (id >= 0 && id < max_touch && s->touches[id].down) {
 		s->touches[id].x = wl_fixed_to_double(fx);
 		s->touches[id].y = wl_fixed_to_double(fy);
+		slider_event(s, s->touches[id].node, s->touches[id].x, Event::SliderMoved);
 	}
 }
 static void touch_frame(void *, wl_touch *) {}
 static void touch_cancel(void *data, wl_touch *) {
 	auto *s = static_cast<Core::State *>(data);
 	for (auto &t : s->touches) {
+		if (t.down && t.node) s->bridge.push_event({Event::Released, t.node, t.x, t.y});
 		t.down = false;
 	}
 }
@@ -181,8 +214,75 @@ static const wl_touch_listener touch_listener = {
 	touch_down, touch_up, touch_motion, touch_frame, touch_cancel,
 };
 
+static void update_input(Core::State *s) {
+	s->pending_text.clear();
+	if (!s->entered) return;
+	if (s->enabled) {
+		zwp_text_input_v3_disable(s->input);
+		zwp_text_input_v3_commit(s->input);
+		++s->commits;
+		s->enabled = false;
+	}
+	uint32_t purpose;
+	if (s->mode == "text") purpose = ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL;
+	else if (s->mode == "password") purpose = ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PASSWORD;
+	else if (s->mode == "pin") purpose = ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PIN;
+	else return;
+	zwp_text_input_v3_enable(s->input);
+	uint32_t hints = s->mode == "text" ? 0 :
+		ZWP_TEXT_INPUT_V3_CONTENT_HINT_HIDDEN_TEXT | ZWP_TEXT_INPUT_V3_CONTENT_HINT_SENSITIVE_DATA;
+	zwp_text_input_v3_set_content_type(s->input, hints, purpose);
+	zwp_text_input_v3_commit(s->input);
+	++s->commits;
+	s->enabled = true;
+}
+
+static const zwp_text_input_v3_listener input_listener = {
+	[](void *data, zwp_text_input_v3 *, wl_surface *surface) {
+		auto *s = static_cast<Core::State *>(data);
+		s->entered = surface == s->surface;
+		update_input(s);
+	},
+	[](void *data, zwp_text_input_v3 *, wl_surface *) {
+		auto *s = static_cast<Core::State *>(data);
+		s->enabled = s->entered = false;
+		s->pending_text.clear();
+	},
+	[](void *, zwp_text_input_v3 *, const char *, int32_t, int32_t) {},
+	[](void *data, zwp_text_input_v3 *, const char *text) {
+		static_cast<Core::State *>(data)->pending_text = text ? text : "";
+	},
+	[](void *, zwp_text_input_v3 *, uint32_t, uint32_t) {},
+	[](void *data, zwp_text_input_v3 *, uint32_t serial) {
+		auto *s = static_cast<Core::State *>(data);
+		if (s->enabled && serial == s->commits && !s->pending_text.empty())
+			s->bridge.push_event({Event::Text, s->input_serial, 0, 0, s->pending_text});
+		s->pending_text.clear();
+	},
+};
+
+static const wl_keyboard_listener keyboard_listener = {
+	[](void *, wl_keyboard *, uint32_t, int fd, uint32_t) { close(fd); },
+	[](void *, wl_keyboard *, uint32_t, wl_surface *, wl_array *) {},
+	[](void *, wl_keyboard *, uint32_t, wl_surface *) {},
+	[](void *data, wl_keyboard *, uint32_t, uint32_t, uint32_t key, uint32_t state) {
+		auto *s = static_cast<Core::State *>(data);
+		if (!s->enabled || state != WL_KEYBOARD_KEY_STATE_PRESSED) return;
+		if (key == KEY_LEFT) s->bridge.push_event({Event::CursorLeft, s->input_serial});
+		if (key == KEY_RIGHT) s->bridge.push_event({Event::CursorRight, s->input_serial});
+		if (key == KEY_BACKSPACE) s->bridge.push_event({Event::Backspace, s->input_serial});
+		if (key == KEY_ENTER) s->bridge.push_event({Event::Return, s->input_serial});
+	},
+	[](void *, wl_keyboard *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {},
+	[](void *, wl_keyboard *, int32_t, int32_t) {},
+};
+
 static void seat_capabilities(void *data, wl_seat *seat, uint32_t caps) {
 	auto *s = static_cast<Core::State *>(data);
+	if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !s->keyboard) {
+		s->keyboard = wl_seat_get_keyboard(seat);
+		wl_keyboard_add_listener(s->keyboard, &keyboard_listener, s);
+	}
 	if ((caps & WL_SEAT_CAPABILITY_TOUCH) && !s->touch) {
 		s->touch = wl_seat_get_touch(seat);
 		wl_touch_add_listener(s->touch, &touch_listener, s);
@@ -201,6 +301,9 @@ static void registry_global(void *data, wl_registry *registry, uint32_t name,
 		s->wm_base = static_cast<xdg_wm_base *>(
 			wl_registry_bind(registry, name, &xdg_wm_base_interface, 1));
 		xdg_wm_base_add_listener(s->wm_base, &wm_listener, s);
+	} else if (!strcmp(interface, zwp_text_input_manager_v3_interface.name)) {
+		s->manager = static_cast<zwp_text_input_manager_v3 *>(
+			wl_registry_bind(registry, name, &zwp_text_input_manager_v3_interface, 1));
 	} else if (!strcmp(interface, wl_seat_interface.name) && !s->seat) {
 		s->seat = static_cast<wl_seat *>(
 			wl_registry_bind(registry, name, &wl_seat_interface, std::min(version, 5u)));
@@ -235,6 +338,10 @@ bool Core::State::connect() {
 		return false;
 	}
 	surface = wl_compositor_create_surface(compositor);
+	if (manager && seat) {
+		input = zwp_text_input_manager_v3_get_text_input(manager, seat);
+		zwp_text_input_v3_add_listener(input, &input_listener, this);
+	}
 	window = xdg_wm_base_get_xdg_surface(wm_base, surface);
 	xdg_surface_add_listener(window, &window_listener, this);
 	toplevel = xdg_surface_get_toplevel(window);
@@ -310,6 +417,20 @@ void Core::State::draw(NodeId id, float alpha, float k, float tx, float ty) {
 	material.glow_color = node->glow_color.value;
 	material.surface = node->surface;
 	renderer.rect(x, y, node->width * k, node->height * k, node->radius * k, material, alpha);
+	if (node->kind == Kind::Slider && node->width > thumb * 2) {
+		float mid = y + node->height * k / 2;
+		float start = x + thumb * k, span = (node->width - thumb * 2) * k;
+		Color fill = node->text_color;
+		fill.a *= alpha;
+		renderer.rect(start, mid - 3*k, span, 6*k, 3*k, Color{1, 1, 1, .16f * alpha});
+		renderer.rect(start, mid - 3*k, span * node->position, 6*k, 3*k, fill);
+		renderer.rect(x + span * node->position, mid - thumb*k, 2*thumb*k, 2*thumb*k,
+			thumb*k, Color{1, 1, 1, alpha});
+	}
+	if (node->kind == Kind::Image && node->bitmap) {
+		renderer.image(x, y, node->width * k, node->height * k, node->radius * k,
+			node->bitmap, node->fill_mode, alpha);
+	}
 	if (node->kind == Kind::Label) {
 		Color color = node->text_color;
 		color.a *= alpha;
@@ -381,7 +502,13 @@ void Core::State::run() {
 		auto mutations = bridge.take_mutations();
 		double now = now_seconds();
 		for (const auto &mutation : mutations) {
-			tree.apply(mutation, now);
+			if (mutation.op == Mutation::InputMode) {
+				mode = std::get<std::string>(mutation.value);
+				input_serial = mutation.node;
+				update_input(this);
+			} else {
+				tree.apply(mutation, now);
+			}
 		}
 		dirty |= !mutations.empty();
 		bool was_animating = animating;

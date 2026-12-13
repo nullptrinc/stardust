@@ -80,6 +80,7 @@ Node *Tree::get(NodeId id) {
 
 void Tree::apply(const Mutation &mutation, double now) {
 	switch (mutation.op) {
+	case Mutation::InputMode: return; // handled by Core
 	case Mutation::Create: {
 		Node node;
 		node.id = mutation.node;
@@ -153,9 +154,14 @@ void Tree::apply(const Mutation &mutation, double now) {
 			node->text_color = *color;
 		}
 		break;
+	case Prop::Bitmap:
+		if (auto *bitmap = std::get_if<BitmapPtr>(&value)) node->bitmap = *bitmap;
+		break;
+	case Prop::FillMode: node->fill_mode = FillMode(as_int(value)); break;
 	case Prop::Points:
 		if (auto *points = std::get_if<std::vector<float>>(&value)) node->points = *points;
 		break;
+	case Prop::Position: node->position = std::clamp(as_float(value), 0.f, 1.f); break;
 	case Prop::FontSize: node->font_size = as_float(value); break;
 	case Prop::Bold: node->bold = as_int(value) != 0; break;
 	case Prop::Layout: node->layout = Layout(as_int(value)); break;
@@ -222,7 +228,13 @@ void Tree::settle() {
 
 void Tree::measure(const Node &node, TextMetrics &metrics, float &width, float &height) {
 	width = height = 0;
-	if (node.kind == Kind::Label) {
+	if (node.kind == Kind::Slider) {
+		width = 200;
+		height = 48;
+	} else if (node.kind == Kind::Image && node.bitmap) {
+		width = node.bitmap->width;
+		height = node.bitmap->height;
+	} else if (node.kind == Kind::Label) {
 		width = metrics.text_width(node.text, node.font_size, node.bold);
 		height = metrics.line_height(node.font_size);
 	} else {

@@ -1,5 +1,10 @@
 /* SPDX-License-Identifier: MIT */
 #include <QCoreApplication>
+#include <QQmlContext>
+#include <QQmlEngine>
+#include <QFile>
+#include <QFileInfo>
+#include <png.h>
 #include <QElapsedTimer>
 #include <QMetaMethod>
 #include <QMetaProperty>
@@ -35,8 +40,70 @@ int parse_enum(const QString &text, std::initializer_list<const char *> names) {
 	return 0;
 }
 
+// Only the QML thread touches the filesystem. Live nodes share immutable pixels.
+stardust::BitmapPtr load_png(const QUrl &url) {
+	if (url.isEmpty()) return {};
+	const QString path = url.toLocalFile();
+	if (!url.isLocalFile() || !QFileInfo(path).isFile()) {
+		qWarning() << "Image: expected a local PNG file:" << url;
+		return {};
+	}
+	static QHash<QString, std::weak_ptr<const stardust::Bitmap>> cache;
+	if (auto existing = cache.value(path).lock()) return existing;
+	cache.removeIf([](auto it) { return it.value().expired(); });
+
+	png_image image{};
+	image.version = PNG_IMAGE_VERSION;
+	if (!png_image_begin_read_from_file(&image, QFile::encodeName(path).constData())) {
+		qWarning() << "Image:" << path << image.message;
+		png_image_free(&image);
+		return {};
+	}
+	if (image.width > 4096 || image.height > 4096 || image.width * image.height > 4194304) {
+		qWarning() << "Image: PNG exceeds size limit:" << path;
+		png_image_free(&image);
+		return {};
+	}
+	image.format = PNG_FORMAT_RGBA;
+	auto bitmap = std::make_shared<stardust::Bitmap>();
+	bitmap->width = image.width;
+	bitmap->height = image.height;
+	auto &pixels = bitmap->rgba;
+	pixels.resize(PNG_IMAGE_SIZE(image));
+	if (!png_image_finish_read(&image, nullptr, pixels.data(), 0, nullptr)) {
+		qWarning() << "Image:" << path << image.message;
+		png_image_free(&image);
+		return {};
+	}
+	png_image_free(&image);
+	for (size_t i = 0; i < pixels.size(); i += 4)
+		for (int c = 0; c < 3; ++c)
+			pixels[i+c] = (pixels[i+c] * pixels[i+3] + 127) / 255;
+	cache.insert(path, bitmap);
+	return bitmap;
+}
+
 /* Maps a QML property to the render core's property and value. */
-bool convert(const char *name, const QVariant &value, Prop &prop, Value &out) {
+bool convert(SdNode *node, const char *name, const QVariant &value, Prop &prop, Value &out) {
+	if (node->kind() == stardust::Kind::Slider && qstrcmp(name, "position") == 0) {
+		prop = Prop::Position;
+		out = value.toFloat();
+		return true;
+	}
+	if (node->kind() == stardust::Kind::Image) {
+		if (qstrcmp(name, "source") == 0) {
+			prop = Prop::Bitmap;
+			QUrl url = value.toUrl();
+			if (!url.isEmpty() && qmlContext(node)) url = qmlContext(node)->resolvedUrl(url);
+			out = load_png(url);
+			return true;
+		}
+		if (qstrcmp(name, "fillMode") == 0) {
+			prop = Prop::FillMode;
+			out = parse_enum(value.toString(), {"fit", "crop", "stretch"});
+			return true;
+		}
+	}
 	if (qstrcmp(name, "points") == 0) {
 		prop = Prop::Points;
 		std::vector<float> points;
@@ -108,7 +175,7 @@ bool convert(const char *name, const QVariant &value, Prop &prop, Value &out) {
 			out = parse_enum(value.toString(), {"fill", "start", "center", "end"});
 			break;
 		case Entry::SurfaceKind:
-			out = parse_enum(value.toString(), {"plain", "brushed", "chrome"});
+			out = parse_enum(value.toString(), {"plain", "brushed", "chrome", "lunar"});
 			break;
 		}
 		return true;
@@ -167,7 +234,7 @@ void SdNode::propertyChanged() {
 		}
 		Prop prop;
 		Value value;
-		if (convert(property.name(), property.read(this), prop, value)) {
+		if (convert(this, property.name(), property.read(this), prop, value)) {
 			app->post({Mutation::Set, id, 0, stardust::Kind::Container, prop, std::move(value)});
 		}
 	}
@@ -241,7 +308,7 @@ void SdApp::create(SdNode *node, stardust::NodeId parent) {
 		QMetaProperty property = meta->property(i);
 		Prop prop;
 		Value value;
-		if (convert(property.name(), property.read(node), prop, value)) {
+		if (convert(node, property.name(), property.read(node), prop, value)) {
 			batch_.push_back({Mutation::Set, node->id, 0, stardust::Kind::Container, prop,
 				std::move(value)});
 		}
@@ -266,6 +333,14 @@ bool SdApp::start(SdWindow *window) {
 	create(window, 0);
 	live_ = true;
 	flush();
+	window_ = window;
+	auto updateInput = [this, window] {
+		Mutation m{Mutation::InputMode, ++input_serial_};
+		m.value = window->input_mode_.toStdString();
+		post(std::move(m));
+	};
+	connect(window, &SdWindow::inputModeChanged, this, updateInput);
+	updateInput();
 	return true;
 }
 
@@ -312,7 +387,24 @@ void SdApp::drainEvents() {
 			QCoreApplication::quit();
 			return;
 		}
+		if (event.type == stardust::Event::Text || event.type == stardust::Event::Backspace ||
+				event.type == stardust::Event::CursorLeft || event.type == stardust::Event::CursorRight ||
+				event.type == stardust::Event::Return) {
+			if (event.node != input_serial_) continue;
+			if (event.type == stardust::Event::Text) emit window_->textCommitted(QString::fromStdString(event.text));
+			else if (event.type == stardust::Event::Backspace) emit window_->backspace();
+			else if (event.type == stardust::Event::Return) emit window_->accepted();
+			else emit window_->cursorMoved(event.type == stardust::Event::CursorLeft ? -1 : 1);
+			continue;
+		}
 		SdNode *node = nodes_.value(event.node);
+		if (event.type == stardust::Event::SliderMoved || event.type == stardust::Event::SliderCommitted) {
+			if (auto *slider = qobject_cast<SdSlider *>(node)) {
+				if (event.type == stardust::Event::SliderMoved) emit slider->moved(event.x);
+				else emit slider->committed(event.x);
+			}
+			continue;
+		}
 		/* pressed holds for the touched node and all its ancestors. */
 		for (SdNode *n = node; n && event.type != stardust::Event::Clicked; n = n->parentNode()) {
 			n->setPressed(event.type == stardust::Event::Pressed);

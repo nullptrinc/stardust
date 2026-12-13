@@ -11,6 +11,8 @@
 #include <cstdio>
 #include "constellation-qml.h"
 #include "theme.h"
+#include "../LunarTactile/FocusTactile.h"
+#include "../FocusMultimedia/Ringtone.h"
 #include "stardust.h"
 
 /* SIGUSR1 taps the first element that handles onClicked, for testing. */
@@ -32,8 +34,12 @@ int main(int argc, char *argv[]) {
 	qmlRegisterType<SdNode>("Stardust", 1, 0, "Container");
 	qmlRegisterType<SdLabel>("Stardust", 1, 0, "Label");
 	qmlRegisterType<SdTimer>("Stardust", 1, 0, "Timer");
+	qmlRegisterType<SdSlider>("Stardust", 1, 0, "Slider");
+	qmlRegisterType<SdImage>("Stardust", 1, 0, "Image");
 	qmlRegisterType<SdPlot>("Stardust", 1, 0, "Plot");
 	registerConstellationTypes();
+	registerFocusTactileTypes();
+	qmlRegisterType<FocusRingtone>("FocusMultimedia", 1, 0, "FocusRingtone");
 	registerThemeTypes();
 
 	QQmlEngine engine;

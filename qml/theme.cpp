@@ -6,7 +6,7 @@
 #include <algorithm>
 #include "constellation-qml.h"
 
-static const char *const appearance_path = "/blinks/system/appearance";
+static const char *const appearance_path = "/blinks/appearance";
 
 static bool valid_color(const QString &color) {
 	static const QRegularExpression rgb(QStringLiteral("^#[0-9a-fA-F]{6}$"));
@@ -23,6 +23,8 @@ SdTheme::SdTheme() {
 	appearance_->setPath(QString::fromLatin1(appearance_path));
 	connect(appearance_, &CnBlink::updated, this, &SdTheme::update);
 	appearance_->componentComplete(); /* starts watching, as QML would */
+	control_ = new CnControl(this);
+	control_->setPath(QStringLiteral("/blinks/appearance/control"));
 }
 
 void SdTheme::update() {
@@ -64,7 +66,7 @@ bool SdTheme::setAccent(const QString &color) {
 		qWarning("Theme.setAccent: %s is not #RRGGBB", qPrintable(color));
 		return false;
 	}
-	return appearance_->publish({{QStringLiteral("accent"), color.toLower()}});
+	return !control_->call(QStringLiteral("set-accent"), color.toLower()).isEmpty();
 }
 
 bool SdTheme::setIconStyle(const QString &style) {
@@ -73,7 +75,7 @@ bool SdTheme::setIconStyle(const QString &style) {
 		qWarning("Theme.setIconStyle: %s is not default, dark, tinted or clear", qPrintable(style));
 		return false;
 	}
-	return appearance_->publish({{QStringLiteral("icons"), style}});
+	return !control_->call(QStringLiteral("set-icons"), style).isEmpty();
 }
 
 void registerThemeTypes() {

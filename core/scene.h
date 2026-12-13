@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <variant>
@@ -20,7 +21,7 @@ namespace stardust {
 
 using NodeId = uint32_t;
 
-enum class Kind : uint8_t { Container, Label, Plot };
+enum class Kind : uint8_t { Container, Label, Plot, Image, Slider };
 enum class Layout : uint8_t { Stack, Dock };
 enum class Orientation : uint8_t { TopToBottom, LeftToRight };
 enum class Align : uint8_t { Fill, Start, Center, End };
@@ -35,7 +36,7 @@ struct Color {
 
 enum class Prop : uint8_t {
 	Background, Radius, Opacity, Scale, TranslationX, TranslationY,
-	Text, TextColor, FontSize, Bold, Points,
+	Text, TextColor, FontSize, Bold, Points, Bitmap, FillMode, Position,
 	Layout, Orientation, Spacing, Padding,
 	PreferredWidth, PreferredHeight, HorizontalAlign, VerticalAlign,
 	Animated, // 0: changes apply at once
@@ -48,12 +49,19 @@ enum class Prop : uint8_t {
 	LightAngle, // degrees; on the root node, lights every chrome surface
 };
 
-enum class Surface : uint8_t { Plain, Brushed, Chrome };
+enum class Surface : uint8_t { Plain, Brushed, Chrome, Lunar };
+enum class FillMode : uint8_t { Fit, Crop, Stretch };
 
-using Value = std::variant<float, Color, std::string, int, std::vector<float>>;
+struct Bitmap {
+	int width, height;
+	std::vector<uint8_t> rgba; // premultiplied, top row first
+};
+using BitmapPtr = std::shared_ptr<const Bitmap>;
+
+using Value = std::variant<float, Color, std::string, int, std::vector<float>, BitmapPtr>;
 
 struct Mutation {
-	enum Op : uint8_t { Create, Destroy, Append, Set } op;
+	enum Op : uint8_t { Create, Destroy, Append, Set, InputMode } op;
 	NodeId node = 0;
 	NodeId parent = 0; // Append
 	Kind kind = Kind::Container; // Create
@@ -62,9 +70,10 @@ struct Mutation {
 };
 
 struct Event {
-	enum Type : uint8_t { Pressed, Released, Clicked, Closed } type;
+	enum Type : uint8_t { Pressed, Released, Clicked, SliderMoved, SliderCommitted, Closed, Text, Backspace, Return, CursorLeft, CursorRight } type;
 	NodeId node = 0;
 	float x = 0, y = 0;
+	std::string text;
 };
 
 /* The only state shared between the application and render threads. */

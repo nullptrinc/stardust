@@ -53,12 +53,25 @@ public:
 	void text(float x, float y, const std::string &text, float size, bool bold, Color color,
 		const TextStyle &style = {});
 
+	void image(float x, float y, float w, float h, float radius, const BitmapPtr &bitmap,
+		FillMode mode, float alpha);
 	void lines(float x, float y, float w, float h, const std::vector<float> &points, Color color);
 
 	float text_width(const std::string &text, float size, bool bold) override;
 	float line_height(float size) override;
 
 private:
+	struct Artwork {
+		GLuint program = 0;
+		GLint screen, half, radius, alpha, uv_scale;
+	};
+	Artwork lunar_, image_;
+	using WeakBitmap = std::weak_ptr<const Bitmap>;
+	std::map<WeakBitmap, GLuint, std::owner_less<WeakBitmap>> textures_;
+	GLint max_texture_size_ = 0;
+	void artwork(Artwork &art, const char *fragment, float x, float y, float w, float h,
+		float radius, float alpha, float u = 1, float v = 1);
+
 	struct Glyph {
 		float u0, v0, u1, v1; // atlas coordinates
 		int width, height, left, top;

@@ -31,9 +31,12 @@ struct Node {
 	Animated<float> opacity, scale, tx, ty;
 
 	std::string text;
+	BitmapPtr bitmap;
+	FillMode fill_mode = FillMode::Fit;
 	std::vector<float> points; // independent normalized line segments (x1,y1,x2,y2)
 	Color text_color = Color::rgb(0xffffffff);
 	float font_size = 16;
+	float position = 0;
 	bool bold = false;
 	Color text_shadow, text_glow_color;
 	float text_shadow_offset = 1, text_glow = 0;

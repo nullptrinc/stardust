@@ -13,6 +13,7 @@
 #include <QQmlParserStatus>
 #include <QString>
 #include <QTimer>
+#include <QUrl>
 #include <QVariantList>
 #include <memory>
 #include <vector>
@@ -163,6 +164,38 @@ private:
 	bool bold_ = false;
 };
 
+class SdSlider : public SdNode {
+	Q_OBJECT
+	Q_PROPERTY(qreal position MEMBER position_ NOTIFY positionChanged)
+	Q_PROPERTY(QString textColor MEMBER color_ NOTIFY colorChanged)
+public:
+	using SdNode::SdNode;
+	stardust::Kind kind() const override { return stardust::Kind::Slider; }
+signals:
+	void positionChanged();
+	void colorChanged();
+	void moved(qreal fraction);
+	void committed(qreal fraction);
+private:
+	qreal position_ = 0;
+	QString color_ = QStringLiteral("#4fc3ff");
+};
+
+class SdImage : public SdNode {
+	Q_OBJECT
+	Q_PROPERTY(QUrl source MEMBER source_ NOTIFY sourceChanged)
+	Q_PROPERTY(QString fillMode MEMBER fill_mode_ NOTIFY fillModeChanged)
+public:
+	using SdNode::SdNode;
+	stardust::Kind kind() const override { return stardust::Kind::Image; }
+signals:
+	void sourceChanged();
+	void fillModeChanged();
+private:
+	QUrl source_;
+	QString fill_mode_ = QStringLiteral("fit");
+};
+
 /* Batched line segments in normalized coordinates, rendered on the core thread. */
 class SdPlot : public SdNode {
 	Q_OBJECT
@@ -182,6 +215,7 @@ private:
 /* The top-level element: one application window. */
 class SdWindow : public SdNode {
 	Q_OBJECT
+	Q_PROPERTY(QString inputMode MEMBER input_mode_ NOTIFY inputModeChanged)
 	Q_PROPERTY(QString title MEMBER title_ NOTIFY titleChanged)
 	Q_PROPERTY(QString appId MEMBER app_id_ NOTIFY appIdChanged)
 	/* Where chrome surfaces see the light, in degrees; the tilt will drive it. */
@@ -189,10 +223,16 @@ class SdWindow : public SdNode {
 
 public:
 	using SdNode::SdNode;
+	QString input_mode_;
 	QString title_ = QStringLiteral("Starry"), app_id_ = QStringLiteral("stardust");
 	qreal light_angle_ = 200;
 
 signals:
+	void inputModeChanged();
+	void textCommitted(QString text);
+	void backspace();
+	void cursorMoved(int delta);
+	void accepted();
 	void titleChanged();
 	void appIdChanged();
 	void lightAngleChanged();
@@ -244,6 +284,8 @@ private slots:
 private:
 	void create(SdNode *node, stardust::NodeId parent);
 
+	SdWindow *window_ = nullptr;
+	stardust::NodeId input_serial_ = 0;
 	stardust::Bridge bridge_;
 	std::unique_ptr<stardust::Core> core_;
 	std::vector<stardust::Mutation> batch_;

@@ -17,6 +17,7 @@
 #include <QString>
 
 class CnBlink;
+class CnControl;
 
 class SdTheme : public QObject {
 	Q_OBJECT
@@ -52,6 +53,7 @@ private:
 	QString mix(float toward_white, float brightness, int alpha) const;
 
 	CnBlink *appearance_ = nullptr;
+	CnControl *control_ = nullptr;
 	QString accent_ = default_accent;
 	QString icon_style_ = QStringLiteral("default");
 };
